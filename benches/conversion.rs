@@ -9,6 +9,7 @@ use divan::Bencher;
 use ottotom::convert::{Config, WriteOpenMetrics};
 use ottotom_testsupport::resource_metrics::{
     counter_metrics, gauge_metrics, histogram_metrics, make_large_test_metrics, make_test_metrics,
+    shuffled_counter_metrics,
 };
 
 fn main() {
@@ -68,6 +69,14 @@ fn large_without_scope_and_target_info(bencher: Bencher) {
 #[divan::bench(args = POINT_COUNTS)]
 fn counter(bencher: Bencher, points: usize) {
     let metrics = counter_metrics(points);
+
+    bencher.bench(|| black_box(&metrics).to_openmetrics_string().unwrap());
+}
+
+/// Monotonic sums with eight attributes in a different order for each point.
+#[divan::bench(args = POINT_COUNTS)]
+fn counter_shuffled_labels(bencher: Bencher, points: usize) {
+    let metrics = shuffled_counter_metrics(points);
 
     bencher.bench(|| black_box(&metrics).to_openmetrics_string().unwrap());
 }
