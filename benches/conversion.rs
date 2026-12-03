@@ -11,6 +11,7 @@ use ottotom_testsupport::resource_metrics::{
     counter_metrics, gauge_metrics, histogram_metrics, make_large_test_metrics, make_test_metrics,
     shuffled_counter_metrics,
 };
+use ottotom_testsupport::service_metrics::make_service_metrics;
 
 fn main() {
     divan::main();
@@ -39,6 +40,30 @@ fn large_to_string(bencher: Bencher) {
 #[divan::bench]
 fn large_into_reused_buffer(bencher: Bencher) {
     let metrics = make_large_test_metrics();
+    let capacity = metrics.to_openmetrics_string().unwrap().len();
+
+    bencher
+        .with_inputs(|| String::with_capacity(capacity))
+        .bench_refs(|buffer| {
+            buffer.clear();
+            black_box(&metrics).write_as_openmetrics(buffer).unwrap();
+        });
+}
+
+/// Full conversion of the metrics of one pod of a web service, which has many
+/// metrics of every kind, units, and attributes in no fixed order.
+#[divan::bench]
+fn service_to_string(bencher: Bencher) {
+    let metrics = make_service_metrics();
+
+    bencher.bench(|| black_box(&metrics).to_openmetrics_string().unwrap());
+}
+
+/// The same conversion into a reused buffer, as the exporter does on every
+/// collection.
+#[divan::bench]
+fn service_into_reused_buffer(bencher: Bencher) {
+    let metrics = make_service_metrics();
     let capacity = metrics.to_openmetrics_string().unwrap().len();
 
     bencher
