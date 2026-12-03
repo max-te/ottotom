@@ -48,7 +48,7 @@ opentelemetry.workspace = true
 opentelemetry_sdk.workspace = true
 memchr = "2.8.3"
 itoa = "1.0.18"
-ryu = { version = "1.0.23" }
+zmij = "1.0.23"
 tracing = { version = "0.1.44", optional = true }
 ufmt = { version = "0.2.0", features = ["std"] }
 arc-swap = { version = "1.9.4", optional = true }
