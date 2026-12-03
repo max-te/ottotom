@@ -16,7 +16,7 @@ use unit::get_unit_suffixes;
 use exemplar::{write_bucket_exemplar, write_exemplar};
 use label_sets::{LabeledPoint, drop_repeated_label_sets};
 use labels::{
-    LabelScratch, NameKind, hash_attrs, sanitizes_to, write_attrs_tuple, write_attrs_with,
+    LabelScratch, NameKind, Reserved, Shadowing, hash_attrs, write_attrs_tuple, write_attrs_with,
     write_escaped, write_sanitized_name,
 };
 
@@ -354,7 +354,12 @@ fn write_target_info<U: uWrite>(
     // om[impl info.suffix]
     f.write_str("target_info{")?;
     // c[impl resource.attrs-sanitize] - resource attrs go through the same sanitization
-    write_attrs_tuple(f, &mut LabelScratch::default(), resource.iter())?;
+    write_attrs_tuple(
+        f,
+        &mut LabelScratch::default(),
+        resource.iter(),
+        Reserved::NONE,
+    )?;
     // om[impl info.value]
     f.write_str("} 1\n")?;
     Ok(())
@@ -673,6 +678,7 @@ fn write_otel_scope_info<U: uWrite>(
             f,
             &mut scratch,
             otel_attrs.iter().chain(scope.scope().attributes()),
+            Reserved::NONE,
         )?;
         // om[impl info.value]
         f.write_str("} 1\n")?;
@@ -824,22 +830,34 @@ impl<D: DataPoints> FamilyMember for D {
     ) {
         // c[impl scope.labels-on-points]
         let scope_name_attrs = make_scope_name_attrs(family.ctx.config, scope_name, scope_version);
-        let reserved = reserved_labels(family.ctx.config, D::HISTOGRAM);
+        let reserved = Reserved {
+            labels: reserved_labels(family.ctx.config, D::HISTOGRAM),
+            own: scope_name_attrs.len(),
+        };
         let data_points = self.points();
         let count = data_points.size_hint().0;
         points.reserve(count);
         for (index, point) in data_points.enumerate() {
-            if !keeps_reserved_labels(family.name, D::attributes(point), reserved)
-                || !self.keeps_value(family.name, point)
-            {
-                continue;
-            }
             let start = text.len();
-            let Ok(()) = write_attrs_with(
+            let Ok(shadowing) = write_attrs_with(
                 text,
                 &mut family.ctx.label_scratch,
                 D::attributes(point).chain(scope_name_attrs.iter()),
+                reserved,
             );
+            if let Some(Shadowing { key, label }) = shadowing {
+                // c[impl metadata.drop-warn]
+                warn!(
+                    points = 1,
+                    "Dropping a point of {}: its attribute {key:?} would be written as the reserved label `{label}`",
+                    family.name,
+                );
+                continue;
+            }
+            if !self.keeps_value(family.name, point) {
+                text.truncate(start);
+                continue;
+            }
             points.push(LabeledPoint {
                 member,
                 point: index,
@@ -1302,43 +1320,14 @@ fn make_scope_name_attrs(
 
 /// The labels the converter adds to a point itself, so no point attribute may
 /// be written under one of these names.
-fn reserved_labels(config: Config, histogram: bool) -> &'static [&'static str] {
+fn reserved_labels(config: Config, histogram: bool) -> u8 {
     // om[impl histogram.nole] - `le` is reserved for the bucket threshold
     match (config.scope_info_enabled, histogram) {
-        (true, true) => &["le", "otel_scope_name", "otel_scope_version"],
-        (true, false) => &["otel_scope_name", "otel_scope_version"],
-        (false, true) => &["le"],
-        (false, false) => &[],
+        (true, true) => Reserved::LE | Reserved::SCOPE,
+        (true, false) => Reserved::SCOPE,
+        (false, true) => Reserved::LE,
+        (false, false) => 0,
     }
-}
-
-/// Whether a point of `metric` keeps the `reserved` labels intact. A point with
-/// an attribute that would be written as one of them is dropped with a warning.
-// om[impl labels.unique] - an attribute must not repeat a label the converter adds
-fn keeps_reserved_labels<'a>(
-    metric: &str,
-    mut attrs: impl Iterator<Item = &'a KeyValue>,
-    reserved: &[&'static str],
-) -> bool {
-    if reserved.is_empty() {
-        return true;
-    }
-    let shadowing = attrs.find_map(|kv| {
-        reserved
-            .iter()
-            .find(|label| sanitizes_to(kv.key.as_str(), label))
-            .map(|label| (kv, *label))
-    });
-    let Some((kv, label)) = shadowing else {
-        return true;
-    };
-    // c[impl metadata.drop-warn]
-    warn!(
-        points = 1,
-        "Dropping a point of {metric}: its attribute {:?} would be written as the reserved label `{label}`",
-        kv.key.as_str()
-    );
-    false
 }
 
 /// Renders [`SystemTime`] as a unix timestamp in float seconds into `buffer`.

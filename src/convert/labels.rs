@@ -7,26 +7,35 @@ use opentelemetry::{Array, Key, KeyValue, Value};
 use rustc_hash::FxHasher;
 use ufmt::uWrite;
 
-/// Whether `key` is written as the label name `label`, compared without allocating.
-pub(super) fn sanitizes_to(key: &str, label: &str) -> bool {
-    /// Accepts exactly the text of the label, piece by piece.
-    struct Expect<'l>(&'l str);
+/// The labels the converter writes itself. A point attribute must not be
+/// written under one of these names.
+const RESERVED_LABELS: [&str; 3] = ["le", "otel_scope_name", "otel_scope_version"];
 
-    impl uWrite for Expect<'_> {
-        type Error = ();
+/// The reserved labels that a label set must not take, and the labels of the
+/// set that are exempt.
+#[derive(Clone, Copy)]
+pub(super) struct Reserved {
+    /// bit `i` is set if `RESERVED_LABELS[i]` is reserved
+    pub(super) labels: u8,
+    /// how many labels at the end of the set the converter adds itself
+    pub(super) own: usize,
+}
 
-        fn write_str(&mut self, s: &str) -> Result<(), ()> {
-            self.0 = self.0.strip_prefix(s).ok_or(())?;
-            Ok(())
-        }
-    }
+impl Reserved {
+    /// the bit of `le`
+    pub(super) const LE: u8 = 0b001;
+    /// the bits of `otel_scope_name` and `otel_scope_version`
+    pub(super) const SCOPE: u8 = 0b110;
+    /// Every attribute may be written as it is.
+    pub(super) const NONE: Self = Self { labels: 0, own: 0 };
+}
 
-    // Sanitizing keeps a leading letter, and every reserved label starts with one.
-    if key.as_bytes().first() != label.as_bytes().first() {
-        return false;
-    }
-    let mut expect = Expect(label);
-    write_sanitized_name(&mut expect, key, NameKind::AttributeLabel).is_ok() && expect.0.is_empty()
+/// An attribute that would be written under a reserved label.
+pub(super) struct Shadowing<'a> {
+    /// the key of the attribute
+    pub(super) key: &'a str,
+    /// the reserved label it would be written as
+    pub(super) label: &'static str,
 }
 
 /// Write the attribute string for attrs. Does not write curly braces.
@@ -34,17 +43,19 @@ pub(super) fn write_attrs<'a, I: Iterator<Item = &'a KeyValue>, U: uWrite>(
     f: &mut U,
     attrs: I,
 ) -> Result<(), U::Error> {
-    write_attrs_with(f, &mut LabelScratch::default(), attrs)
+    write_attrs_with(f, &mut LabelScratch::default(), attrs, Reserved::NONE).map(drop)
 }
 
 /// Like [`write_attrs`], but reuses `scratch`, so the per-point writers
-/// allocate nothing new.
+/// allocate nothing new. Writes nothing and returns the first attribute that
+/// would take a `reserved` label.
 pub(super) fn write_attrs_with<'a, I: Iterator<Item = &'a KeyValue>, U: uWrite>(
     f: &mut U,
     scratch: &mut LabelScratch,
     attrs: I,
-) -> Result<(), U::Error> {
-    write_attrs_tuple(f, scratch, attrs.map(|kv| (&kv.key, &kv.value)))
+    reserved: Reserved,
+) -> Result<Option<Shadowing<'a>>, U::Error> {
+    write_attrs_tuple(f, scratch, attrs.map(|kv| (&kv.key, &kv.value)), reserved)
 }
 
 /// One label while a label set is written: its original key and its value.
@@ -90,6 +101,8 @@ struct KeyPlan {
     name_ends: Vec<usize>,
     /// the indices of the keys, sorted by label name and then by key
     order: Vec<usize>,
+    /// the keys written as a reserved label, with the bits of those labels
+    reserved_keys: Vec<(usize, u8)>,
 }
 
 /// The `i`-th piece of `text`, where `ends` holds where each piece ends.
@@ -143,6 +156,29 @@ impl KeyPlan {
         true
     }
 
+    /// The first of the leading `attributes` labels that would be written as
+    /// one of the `reserved` labels. `label_of` is the result of [`Self::place`].
+    // om[impl labels.unique] - an attribute must not repeat a label the converter adds
+    fn shadowing<'a>(
+        &self,
+        labels: &[Label<'a>],
+        label_of: &[usize],
+        attributes: usize,
+        reserved: u8,
+    ) -> Option<Shadowing<'a>> {
+        let (i, bits) = self
+            .reserved_keys
+            .iter()
+            .map(|&(k, bits)| (label_of[k], bits & reserved))
+            .filter(|&(i, bits)| bits != 0 && i < attributes)
+            .min_by_key(|&(i, _)| i)?;
+        let key: &'a Key = labels[i].0;
+        Some(Shadowing {
+            key: key.as_str(),
+            label: RESERVED_LABELS[bits.trailing_zeros() as usize],
+        })
+    }
+
     /// Makes this the plan of the keys of `labels`, whose hashes are `key_hashes`
     /// and sum up to `hash`.
     fn rebuild(&mut self, labels: &[Label<'_>], hash: u64, key_hashes: &[u64]) {
@@ -159,6 +195,18 @@ impl KeyPlan {
             let Ok(()) =
                 write_sanitized_name(&mut self.names, key.as_str(), NameKind::AttributeLabel);
             self.name_ends.push(self.names.len());
+        }
+        self.reserved_keys.clear();
+        for k in 0..labels.len() {
+            let name = piece(&self.names, &self.name_ends, k);
+            let bits = RESERVED_LABELS
+                .iter()
+                .enumerate()
+                .filter(|(_, label)| name == **label)
+                .fold(0, |bits, (i, _)| bits | 1 << i);
+            if bits != 0 {
+                self.reserved_keys.push((k, bits));
+            }
         }
         self.order.clear();
         self.order.extend(0..labels.len());
@@ -194,7 +242,8 @@ pub(super) fn write_attrs_tuple<'a, I: Iterator<Item = Label<'a>>, U: uWrite>(
     f: &mut U,
     scratch: &mut LabelScratch,
     attrs: I,
-) -> Result<(), U::Error> {
+    reserved: Reserved,
+) -> Result<Option<Shadowing<'a>>, U::Error> {
     // c[impl mattrs.to-labels] - attribute keys/values are emitted as label name/value pairs
     let mut labels: Vec<Label<'a>> = recycle(std::mem::take(&mut scratch.labels));
     labels.extend(attrs);
@@ -213,6 +262,11 @@ pub(super) fn write_attrs_tuple<'a, I: Iterator<Item = Label<'a>>, U: uWrite>(
         plan.rebuild(&labels, hash, key_hashes);
         label_of.clear();
         label_of.extend(0..labels.len());
+    }
+    let attributes = labels.len().saturating_sub(reserved.own);
+    if let Some(shadowing) = plan.shadowing(&labels, label_of, attributes, reserved.labels) {
+        scratch.labels = recycle(labels);
+        return Ok(Some(shadowing));
     }
 
     let mut previous_name: Option<&str> = None;
@@ -237,7 +291,7 @@ pub(super) fn write_attrs_tuple<'a, I: Iterator<Item = Label<'a>>, U: uWrite>(
         f.write_char('"')?;
     }
     scratch.labels = recycle(labels);
-    Ok(())
+    Ok(None)
 }
 
 /// Calculates a hash of the [`KeyValue`] pairs which is invariant under reordering of the [`KeyValue`]s within the [`Iterator`].
