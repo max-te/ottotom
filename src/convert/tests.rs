@@ -14,7 +14,6 @@ use ottotom_testsupport::resource_metrics::{
     collect_from_scopes, collect_metrics, collect_metrics_with_temporality, make_test_metrics,
 };
 use ottotom_testsupport::timestamps::ExtractTimestamps;
-use ufmt::uwrite;
 
 use super::exemplar::{ExemplarPoint, falls_in_bucket};
 use super::label_sets::sort_by_label_set;
@@ -376,10 +375,8 @@ fn test_to_timestamp() {
 
     // Test with a known timestamp
     let time = UNIX_EPOCH + Duration::from_secs(1_625_097_600);
-    let timestamp = to_timestamp(time);
-    let mut output = String::new();
-    uwrite!(output, "{}", timestamp).unwrap();
-    assert_eq!(output, "1625097600.0");
+    let mut buffer = zmij::Buffer::new();
+    assert_eq!(to_timestamp(time, &mut buffer), "1625097600.0");
 }
 
 #[test]

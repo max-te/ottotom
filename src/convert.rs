@@ -10,7 +10,7 @@ use opentelemetry_sdk::metrics::data::{
     ResourceMetrics, Sum, SumDataPoint,
 };
 use opentelemetry_sdk::metrics::data::{Metric, ScopeMetrics};
-use ufmt::{uDisplay, uWrite, uwrite, uwriteln};
+use ufmt::{uWrite, uwrite, uwriteln};
 use unit::get_unit_suffixes;
 
 use exemplar::{write_bucket_exemplar, write_exemplar};
@@ -1012,8 +1012,9 @@ fn write_histogram_samples<'p, T: Numeric + Copy + 'p, U: uWrite>(
     histogram: &Histogram<T>,
     points: impl Iterator<Item = (&'p HistogramDataPoint<T>, &'p str)>,
 ) -> Result<(), U::Error> {
-    let ts = to_timestamp(histogram.time());
-    let created = to_timestamp(histogram.start_time());
+    let (mut ts_buffer, mut created_buffer) = (zmij::Buffer::new(), zmij::Buffer::new());
+    let ts = to_timestamp(histogram.time(), &mut ts_buffer);
+    let created = to_timestamp(histogram.start_time(), &mut created_buffer);
     assert_eq!(
         histogram.temporality(),
         Temporality::Cumulative,
@@ -1187,8 +1188,9 @@ fn write_counter_samples<'p, T: Numeric + Copy + 'p, U: uWrite>(
         "Only cumulative sums are supported"
     );
 
-    let ts = to_timestamp(sum.time());
-    let created = to_timestamp(sum.start_time());
+    let (mut ts_buffer, mut created_buffer) = (zmij::Buffer::new(), zmij::Buffer::new());
+    let ts = to_timestamp(sum.time(), &mut ts_buffer);
+    let created = to_timestamp(sum.start_time(), &mut created_buffer);
 
     if sum.is_monotonic() {
         for (point, attrs) in points {
@@ -1260,7 +1262,8 @@ impl<T: Numeric + Copy> DataPoints for Gauge<T> {
         family: &mut FamilyContext<'_, U>,
         points: impl Iterator<Item = (&'p Self::Point, &'p str)>,
     ) -> Result<(), U::Error> {
-        let ts = to_timestamp(self.time());
+        let mut ts_buffer = zmij::Buffer::new();
+        let ts = to_timestamp(self.time(), &mut ts_buffer);
         for (point, attrs) in points {
             // c[impl exemplar.types] - exemplars on gauges are dropped
             uwrite!(
@@ -1338,12 +1341,13 @@ fn keeps_reserved_labels<'a>(
     false
 }
 
-/// Get a [`uDisplay`] implementation which shows [`SystemTime`] as a unix timestamp in float seconds.
+/// Renders [`SystemTime`] as a unix timestamp in float seconds into `buffer`.
+/// Every sample of a metric repeats its timestamp, so callers render it once.
 // om[impl timestamp.unix]
-fn to_timestamp(time: SystemTime) -> impl uDisplay {
+fn to_timestamp(time: SystemTime, buffer: &mut zmij::Buffer) -> &str {
     let ts = time
         .duration_since(SystemTime::UNIX_EPOCH)
         .expect("Time went backwards")
         .as_secs_f64();
-    ts.fast_display()
+    buffer.format(ts)
 }

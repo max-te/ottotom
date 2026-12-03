@@ -119,7 +119,7 @@ pub(super) fn write_exemplar<'a, E: ExemplarPoint + 'a, U: uWrite>(
         f,
         "}} {} {}",
         exemplar.value().fast_display(),
-        to_timestamp(exemplar.time()),
+        to_timestamp(exemplar.time(), &mut zmij::Buffer::new()),
     )?;
     Ok(())
 }
