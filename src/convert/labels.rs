@@ -4,6 +4,7 @@ use std::fmt::Write;
 use std::hash::{DefaultHasher, Hasher};
 
 use opentelemetry::{Array, Key, KeyValue, Value};
+use rustc_hash::FxHasher;
 use ufmt::uWrite;
 
 /// Whether `key` is written as the label name `label`, compared without allocating.
@@ -54,6 +55,10 @@ type Label<'a> = (&'a Key, &'a Value);
 pub(super) struct LabelScratch {
     /// the names and write order of the keys of the last label set
     plan: KeyPlan,
+    /// the hash of each key of the label set being written
+    key_hashes: Vec<u64>,
+    /// for each key of the plan, the index of its label in the label set being written
+    label_of: Vec<usize>,
     /// the memory of a `Vec<Label>`, kept empty between label sets
     labels: Vec<(usize, usize)>,
 }
@@ -66,10 +71,15 @@ const _: () = {
 };
 
 /// The label names of one label set and the order they are written in. The
-/// points of one metric usually share their keys, so the plan of one label
-/// set serves the next, and only the values are rendered again.
+/// points of one metric usually share their keys, though not their order, so
+/// the plan of one label set serves the next, and only the values are
+/// rendered again.
 #[derive(Default)]
 struct KeyPlan {
+    /// the sum of the key hashes, which does not depend on the order of the keys
+    hash: u64,
+    /// the hash of each key
+    key_hashes: Vec<u64>,
     /// the original keys, back to back
     keys: String,
     /// where each key ends in `keys`
@@ -89,17 +99,56 @@ fn piece<'t>(text: &'t str, ends: &[usize], i: usize) -> &'t str {
 }
 
 impl KeyPlan {
-    /// Whether `labels` have exactly the keys of this plan, in the same order.
-    fn fits(&self, labels: &[Label<'_>]) -> bool {
-        self.key_ends.len() == labels.len()
-            && labels
-                .iter()
-                .enumerate()
-                .all(|(i, (key, _))| piece(&self.keys, &self.key_ends, i) == key.as_str())
+    /// Whether `labels` have exactly the keys of this plan, in any order. If
+    /// so, `label_of[k]` becomes the index of the label with the `k`-th key.
+    ///
+    /// `hash` and `key_hashes` belong to `labels`. They only select
+    /// candidates: the keys themselves decide, so a collision cannot misplace
+    /// a label.
+    fn place(
+        &self,
+        labels: &[Label<'_>],
+        hash: u64,
+        key_hashes: &[u64],
+        label_of: &mut Vec<usize>,
+    ) -> bool {
+        let count = labels.len();
+        if self.hash != hash || self.key_ends.len() != count {
+            return false;
+        }
+        label_of.clear();
+        label_of.resize(count, usize::MAX);
+        for (i, ((key, _), &key_hash)) in labels.iter().zip(key_hashes).enumerate() {
+            // The search starts at `i`, where the key sits if the order is the plan's own.
+            let mut found = false;
+            for step in 0..count {
+                let k = if i + step < count {
+                    i + step
+                } else {
+                    i + step - count
+                };
+                if label_of[k] == usize::MAX
+                    && self.key_hashes[k] == key_hash
+                    && piece(&self.keys, &self.key_ends, k) == key.as_str()
+                {
+                    label_of[k] = i;
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return false;
+            }
+        }
+        true
     }
 
-    /// Makes this the plan of the keys of `labels`.
-    fn rebuild(&mut self, labels: &[Label<'_>]) {
+    /// Makes this the plan of the keys of `labels`, whose hashes are `key_hashes`
+    /// and sum up to `hash`.
+    fn rebuild(&mut self, labels: &[Label<'_>], hash: u64, key_hashes: &[u64]) {
+        self.hash = hash;
+        self.key_hashes.clear();
+        self.key_hashes.extend_from_slice(key_hashes);
         self.keys.clear();
         self.key_ends.clear();
         self.names.clear();
@@ -124,6 +173,13 @@ impl KeyPlan {
     }
 }
 
+/// A fast, non-cryptographic hash of `key`.
+fn key_hash(key: &Key) -> u64 {
+    let mut hasher = FxHasher::default();
+    hasher.write(key.as_str().as_bytes());
+    hasher.finish()
+}
+
 /// Turns an empty `Vec<T>` into an empty `Vec<V>`. The standard library
 /// collects a mapped `vec::IntoIter` in place when `T` and `V` have the same
 /// layout, so the memory is reused and nothing is allocated.
@@ -142,14 +198,26 @@ pub(super) fn write_attrs_tuple<'a, I: Iterator<Item = Label<'a>>, U: uWrite>(
     // c[impl mattrs.to-labels] - attribute keys/values are emitted as label name/value pairs
     let mut labels: Vec<Label<'a>> = recycle(std::mem::take(&mut scratch.labels));
     labels.extend(attrs);
-    let plan = &mut scratch.plan;
-    if !plan.fits(&labels) {
-        plan.rebuild(&labels);
+    let LabelScratch {
+        plan,
+        key_hashes,
+        label_of,
+        ..
+    } = scratch;
+    key_hashes.clear();
+    key_hashes.extend(labels.iter().map(|(key, _)| key_hash(key)));
+    let hash = key_hashes
+        .iter()
+        .fold(0, |sum, h| u64::wrapping_add(sum, *h));
+    if !plan.place(&labels, hash, key_hashes, label_of) {
+        plan.rebuild(&labels, hash, key_hashes);
+        label_of.clear();
+        label_of.extend(0..labels.len());
     }
 
     let mut previous_name: Option<&str> = None;
-    for &i in &plan.order {
-        let name = piece(&plan.names, &plan.name_ends, i);
+    for &k in &plan.order {
+        let name = piece(&plan.names, &plan.name_ends, k);
         if previous_name == Some(name) {
             // c[impl mattrs.key-sanitize.collisions] - values of one label are joined with `;`
             f.write_char(';')?;
@@ -162,7 +230,7 @@ pub(super) fn write_attrs_tuple<'a, I: Iterator<Item = Label<'a>>, U: uWrite>(
         }
         // c[impl mattrs.type-conversion] - non-string values are stringified
         // c[impl attrs.stringify] - as opentelemetry-sdk's `Value::as_str` does
-        write_escaped_value(f, labels[i].1)?;
+        write_escaped_value(f, labels[label_of[k]].1)?;
         previous_name = Some(name);
     }
     if previous_name.is_some() {
