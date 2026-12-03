@@ -46,25 +46,83 @@ pub(super) fn write_attrs_with<'a, I: Iterator<Item = &'a KeyValue>, U: uWrite>(
     write_attrs_tuple(f, scratch, attrs.map(|kv| (&kv.key, &kv.value)))
 }
 
-/// One label while a label set is written: the byte range of its sanitized
-/// name in [`LabelScratch::names`], its original key and its value.
-type Label<'a> = (usize, usize, &'a Key, &'a Value);
+/// One label while a label set is written: its original key and its value.
+type Label<'a> = (&'a Key, &'a Value);
 
 /// Reusable buffers for writing one label set.
 #[derive(Default)]
 pub(super) struct LabelScratch {
-    /// the sanitized label names, back to back
-    names: String,
+    /// the names and write order of the keys of the last label set
+    plan: KeyPlan,
     /// the memory of a `Vec<Label>`, kept empty between label sets
-    labels: Vec<(usize, usize, usize, usize)>,
+    labels: Vec<(usize, usize)>,
 }
 
 // The label list reuses the memory of `LabelScratch::labels`, so both
 // element types must have the same layout.
 const _: () = {
-    assert!(size_of::<Label<'static>>() == size_of::<(usize, usize, usize, usize)>());
-    assert!(align_of::<Label<'static>>() == align_of::<(usize, usize, usize, usize)>());
+    assert!(size_of::<Label<'static>>() == size_of::<(usize, usize)>());
+    assert!(align_of::<Label<'static>>() == align_of::<(usize, usize)>());
 };
+
+/// The label names of one label set and the order they are written in. The
+/// points of one metric usually share their keys, so the plan of one label
+/// set serves the next, and only the values are rendered again.
+#[derive(Default)]
+struct KeyPlan {
+    /// the original keys, back to back
+    keys: String,
+    /// where each key ends in `keys`
+    key_ends: Vec<usize>,
+    /// the sanitized label names, back to back, in key order
+    names: String,
+    /// where each name ends in `names`
+    name_ends: Vec<usize>,
+    /// the indices of the keys, sorted by label name and then by key
+    order: Vec<usize>,
+}
+
+/// The `i`-th piece of `text`, where `ends` holds where each piece ends.
+fn piece<'t>(text: &'t str, ends: &[usize], i: usize) -> &'t str {
+    let start = if i == 0 { 0 } else { ends[i - 1] };
+    &text[start..ends[i]]
+}
+
+impl KeyPlan {
+    /// Whether `labels` have exactly the keys of this plan, in the same order.
+    fn fits(&self, labels: &[Label<'_>]) -> bool {
+        self.key_ends.len() == labels.len()
+            && labels
+                .iter()
+                .enumerate()
+                .all(|(i, (key, _))| piece(&self.keys, &self.key_ends, i) == key.as_str())
+    }
+
+    /// Makes this the plan of the keys of `labels`.
+    fn rebuild(&mut self, labels: &[Label<'_>]) {
+        self.keys.clear();
+        self.key_ends.clear();
+        self.names.clear();
+        self.name_ends.clear();
+        for (key, _) in labels {
+            self.keys.push_str(key.as_str());
+            self.key_ends.push(self.keys.len());
+            let Ok(()) =
+                write_sanitized_name(&mut self.names, key.as_str(), NameKind::AttributeLabel);
+            self.name_ends.push(self.names.len());
+        }
+        self.order.clear();
+        self.order.extend(0..labels.len());
+        let (names, name_ends) = (&self.names, &self.name_ends);
+        // c[impl mattrs.key-sanitize.collisions] - colliding labels become adjacent,
+        // in the order of their original keys
+        self.order.sort_unstable_by(|&a, &b| {
+            piece(names, name_ends, a)
+                .cmp(piece(names, name_ends, b))
+                .then_with(|| labels[a].0.cmp(labels[b].0))
+        });
+    }
+}
 
 /// Turns an empty `Vec<T>` into an empty `Vec<V>`. The standard library
 /// collects a mapped `vec::IntoIter` in place when `T` and `V` have the same
@@ -76,32 +134,22 @@ fn recycle<T, V>(mut vec: Vec<T>) -> Vec<V> {
         .collect()
 }
 
-pub(super) fn write_attrs_tuple<'a, I: Iterator<Item = (&'a Key, &'a Value)>, U: uWrite>(
+pub(super) fn write_attrs_tuple<'a, I: Iterator<Item = Label<'a>>, U: uWrite>(
     f: &mut U,
     scratch: &mut LabelScratch,
     attrs: I,
 ) -> Result<(), U::Error> {
     // c[impl mattrs.to-labels] - attribute keys/values are emitted as label name/value pairs
-    // Each key is sanitized once into `label_names`; a label holds its byte range there.
-    let label_names = &mut scratch.names;
-    label_names.clear();
     let mut labels: Vec<Label<'a>> = recycle(std::mem::take(&mut scratch.labels));
-    labels.extend(attrs.map(|(key, value)| {
-        let start = label_names.len();
-        let Ok(()) = write_sanitized_name(label_names, key.as_str(), NameKind::AttributeLabel);
-        (start, label_names.len(), key, value)
-    }));
-    // c[impl mattrs.key-sanitize.collisions] - colliding labels become adjacent,
-    // in the order of their original keys
-    labels.sort_unstable_by(|a, b| {
-        label_names[a.0..a.1]
-            .cmp(&label_names[b.0..b.1])
-            .then_with(|| a.2.cmp(b.2))
-    });
+    labels.extend(attrs);
+    let plan = &mut scratch.plan;
+    if !plan.fits(&labels) {
+        plan.rebuild(&labels);
+    }
 
     let mut previous_name: Option<&str> = None;
-    for &(start, end, _, value) in &labels {
-        let name = &label_names[start..end];
+    for &i in &plan.order {
+        let name = piece(&plan.names, &plan.name_ends, i);
         if previous_name == Some(name) {
             // c[impl mattrs.key-sanitize.collisions] - values of one label are joined with `;`
             f.write_char(';')?;
@@ -114,7 +162,7 @@ pub(super) fn write_attrs_tuple<'a, I: Iterator<Item = (&'a Key, &'a Value)>, U:
         }
         // c[impl mattrs.type-conversion] - non-string values are stringified
         // c[impl attrs.stringify] - as opentelemetry-sdk's `Value::as_str` does
-        write_escaped_value(f, value)?;
+        write_escaped_value(f, labels[i].1)?;
         previous_name = Some(name);
     }
     if previous_name.is_some() {
