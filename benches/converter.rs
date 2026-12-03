@@ -19,8 +19,42 @@ use tango_bench::{Benchmark, IntoBenchmarks, benchmark_fn, tango_benchmarks};
 /// Number of distinct attribute sets used by the scaling benchmarks.
 const POINT_COUNTS: [usize; 3] = [16, 256, 2048];
 
+/// Fixes glibc's malloc thresholds, which it otherwise adapts while running.
+///
+/// The output of `histogram/2048` is a few MiB. Depending on the thresholds at
+/// that moment, its memory either stays in the heap or goes back to the kernel
+/// after each iteration and is page-faulted in again, which costs about twice
+/// as much. Which of the two a run gets is arbitrary, and in a comparison one
+/// side can get the slow one.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn pin_malloc_thresholds() {
+    use std::ffi::c_int;
+
+    const M_TRIM_THRESHOLD: c_int = -1;
+    const M_MMAP_THRESHOLD: c_int = -3;
+    /// The largest mmap threshold glibc accepts on 64-bit targets.
+    const MMAP_THRESHOLD: c_int = 32 << 20;
+    const TRIM_THRESHOLD: c_int = 1 << 30;
+
+    unsafe extern "C" {
+        fn mallopt(param: c_int, value: c_int) -> c_int;
+    }
+
+    // SAFETY: `mallopt` only reads its two integer arguments, and no
+    // benchmark has run yet.
+    let accepted = unsafe {
+        mallopt(M_MMAP_THRESHOLD, MMAP_THRESHOLD) == 1
+            && mallopt(M_TRIM_THRESHOLD, TRIM_THRESHOLD) == 1
+    };
+    assert!(accepted, "glibc rejected the malloc thresholds");
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn pin_malloc_thresholds() {}
+
 #[must_use]
 pub fn benchmarks() -> impl IntoBenchmarks {
+    pin_malloc_thresholds();
     let mut all = vec![
         // Full conversion of a small, mixed set of metrics into a fresh String.
         benchmark_fn("small_to_string", |b| {
