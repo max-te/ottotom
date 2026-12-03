@@ -10,9 +10,9 @@ pub trait Numeric {
 }
 
 #[derive(Copy, Clone)]
-struct RyuDisplay(f64);
+struct FloatDisplay(f64);
 
-impl uDisplay for RyuDisplay {
+impl uDisplay for FloatDisplay {
     fn fmt<W>(&self, f: &mut ufmt::Formatter<'_, W>) -> Result<(), W::Error>
     where
         W: ufmt::uWrite + ?Sized,
@@ -22,7 +22,7 @@ impl uDisplay for RyuDisplay {
             f.write_char(if self.0.is_sign_positive() { '+' } else { '-' })?;
             f.write_str("Inf")
         } else {
-            let mut buffer = ryu::Buffer::new();
+            let mut buffer = zmij::Buffer::new();
             let formatted = buffer.format(self.0);
 
             f.write_str(formatted)
@@ -48,14 +48,14 @@ impl uDisplay for CanonicalDisplay {
         W: ufmt::uWrite + ?Sized,
     {
         if !self.0.is_finite() {
-            return RyuDisplay(self.0).fmt(f);
+            return FloatDisplay(self.0).fmt(f);
         }
-        let mut buffer = ryu::Buffer::new();
+        let mut buffer = zmij::Buffer::new();
         let text = buffer.format_finite(self.0);
         let shortest = Shortest::read(text);
         let digits = shortest.digits();
         let exponent = shortest.point - 1;
-        // ryu's fixed notation with at least one decimal is canonical.
+        // zmij's fixed notation with at least one decimal is canonical.
         if digits.is_empty() || (-4..6).contains(&exponent) {
             return f.write_str(text);
         }
@@ -77,7 +77,7 @@ impl uDisplay for CanonicalDisplay {
     }
 }
 
-/// The shortest digits of a finite number, read back from ryu's output. The
+/// The shortest digits of a finite number, read back from zmij's output. The
 /// number is `0.DIGITS × 10^point`, negated if `negative`.
 struct Shortest {
     negative: bool,
@@ -88,7 +88,7 @@ struct Shortest {
 }
 
 impl Shortest {
-    /// Reads ryu's output, which is `[-]` followed by `DDD.0`, `DD.DD`,
+    /// Reads zmij's output, which is `[-]` followed by `DDD.0`, `DD.DD`,
     /// `0.000DD`, `DeE` or `D.DDDeE`, where the exponent `E` may be negative.
     fn read(text: &str) -> Self {
         let (negative, unsigned) = match text.strip_prefix('-') {
@@ -98,12 +98,12 @@ impl Shortest {
         let (mantissa, exponent) = match unsigned.split_once('e') {
             Some((mantissa, exponent)) => (
                 mantissa,
-                exponent.parse().expect("ryu writes a decimal exponent"),
+                exponent.parse().expect("zmij writes a decimal exponent"),
             ),
             None => (unsigned, 0),
         };
         let (integer, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-        let integer_len = i32::try_from(integer.len()).expect("ryu writes at most 17 digits");
+        let integer_len = i32::try_from(integer.len()).expect("zmij writes at most 17 digits");
 
         let mut shortest = Shortest {
             negative,
@@ -126,7 +126,7 @@ impl Shortest {
     }
 
     fn digits(&self) -> &str {
-        std::str::from_utf8(&self.digits[..self.len]).expect("ryu writes ASCII digits")
+        std::str::from_utf8(&self.digits[..self.len]).expect("zmij writes ASCII digits")
     }
 }
 
@@ -134,7 +134,7 @@ impl Shortest {
 impl Numeric for f64 {
     #[inline]
     fn fast_display(&self) -> impl uDisplay + Copy + use<> {
-        RyuDisplay(*self)
+        FloatDisplay(*self)
     }
 
     #[inline]
