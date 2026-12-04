@@ -93,6 +93,46 @@ pub fn counter_metrics(points: usize) -> ResourceMetrics {
     })
 }
 
+/// A monotonic sum named `http.server.requests` with eight attributes per
+/// point, scaled to `points` distinct attribute sets. Every point lists its
+/// attributes in another order, as call sites that build them independently
+/// would.
+pub fn shuffled_counter_metrics(points: usize) -> ResourceMetrics {
+    const KEYS: [&str; 8] = [
+        "http.route",
+        "http.request.method",
+        "http.response.status_code",
+        "server.address",
+        "url.scheme",
+        "network.protocol.version",
+        "user_agent.original",
+        "deployment.environment",
+    ];
+    collect_metrics(|meter| {
+        let counter = meter
+            .u64_counter("http.server.requests")
+            .with_unit("s")
+            .with_description("Number of handled requests")
+            .build();
+        // A fixed linear congruential generator keeps the orders reproducible.
+        let mut state = 1_u32;
+        for i in 0..points {
+            let mut attributes: Vec<KeyValue> = KEYS
+                .iter()
+                .enumerate()
+                // Only the first value is unique, so the attribute sets differ.
+                .map(|(k, key)| KeyValue::new(*key, format!("{key}-{}", i % (k * 3 + 1))))
+                .collect();
+            attributes[0] = KeyValue::new(KEYS[0], format!("/api/v1/resource/{i}"));
+            for j in (1..attributes.len()).rev() {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                attributes.swap(j, (state >> 16) as usize % (j + 1));
+            }
+            counter.add(42 * i as u64, &attributes);
+        }
+    })
+}
+
 /// A gauge named `system.memory.utilization`, scaled to `points` distinct
 /// attribute sets.
 pub fn gauge_metrics(points: usize) -> ResourceMetrics {
