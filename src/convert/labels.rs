@@ -112,12 +112,46 @@ fn piece<'t>(text: &'t str, ends: &[usize], i: usize) -> &'t str {
 }
 
 impl KeyPlan {
+    /// Whether `labels` have exactly the keys of this plan, in the same order.
+    fn fits(&self, labels: &[Label<'_>]) -> bool {
+        self.key_ends.len() == labels.len()
+            && labels
+                .iter()
+                .enumerate()
+                .all(|(i, (key, _))| piece(&self.keys, &self.key_ends, i) == key.as_str())
+    }
+
+    /// Computes the key hashes of this plan when they have not been cached yet.
+    /// Plans matched only in order skip hashing.
+    fn ensure_hashes(&mut self) {
+        if self.key_hashes.len() == self.key_ends.len() {
+            return;
+        }
+        self.key_hashes.clear();
+        let mut sum = 0_u64;
+        for k in 0..self.key_ends.len() {
+            let h = key_hash(piece(&self.keys, &self.key_ends, k));
+            self.key_hashes.push(h);
+            sum = sum.wrapping_add(h);
+        }
+        self.hash = sum;
+    }
+
+    /// Stores already-computed key hashes for this plan, so a later out-of-order
+    /// match does not hash the plan's keys again.
+    fn set_hashes(&mut self, hash: u64, key_hashes: &[u64]) {
+        self.hash = hash;
+        self.key_hashes.clear();
+        self.key_hashes.extend_from_slice(key_hashes);
+    }
+
     /// Whether `labels` have exactly the keys of this plan, in any order. If
     /// so, `label_of[k]` becomes the index of the label with the `k`-th key.
     ///
     /// `hash` and `key_hashes` belong to `labels`. They only select
     /// candidates: the keys themselves decide, so a collision cannot misplace
-    /// a label.
+    /// a label. The caller must ensure this plan's hashes are populated via
+    /// [`Self::ensure_hashes`].
     fn place(
         &self,
         labels: &[Label<'_>],
@@ -131,45 +165,36 @@ impl KeyPlan {
         }
         label_of.clear();
         label_of.resize(count, usize::MAX);
+        let plan_hashes = &self.key_hashes[..count];
+        let label_of = &mut label_of[..count];
         for (i, ((key, _), &key_hash)) in labels.iter().zip(key_hashes).enumerate() {
-            // The search starts at `i`, where the key sits if the order is the plan's own.
-            let mut found = false;
-            for step in 0..count {
-                let k = if i + step < count {
-                    i + step
-                } else {
-                    i + step - count
-                };
-                if label_of[k] == usize::MAX
-                    && self.key_hashes[k] == key_hash
+            let Some((k, _)) = plan_hashes.iter().enumerate().find(|&(k, &h)| {
+                h == key_hash
+                    && label_of[k] == usize::MAX
                     && piece(&self.keys, &self.key_ends, k) == key.as_str()
-                {
-                    label_of[k] = i;
-                    found = true;
-                    break;
-                }
-            }
-            if !found {
+            }) else {
                 return false;
-            }
+            };
+            label_of[k] = i;
         }
         true
     }
 
     /// The first of the leading `attributes` labels that would be written as
-    /// one of the `reserved` labels. `label_of` is the result of [`Self::place`].
+    /// one of the `reserved` labels. `index` maps each key index of this plan
+    /// to its position in `labels`.
     // om[impl labels.unique] - an attribute must not repeat a label the converter adds
     fn shadowing<'a>(
         &self,
         labels: &[Label<'a>],
-        label_of: &[usize],
+        index: impl Fn(usize) -> usize,
         attributes: usize,
         reserved: u8,
     ) -> Option<Shadowing<'a>> {
         let (i, bits) = self
             .reserved_keys
             .iter()
-            .map(|&(k, bits)| (label_of[k], bits & reserved))
+            .map(|&(k, bits)| (index(k), bits & reserved))
             .filter(|&(i, bits)| bits != 0 && i < attributes)
             .min_by_key(|&(i, _)| i)?;
         let key: &'a Key = labels[i].0;
@@ -179,12 +204,42 @@ impl KeyPlan {
         })
     }
 
-    /// Makes this the plan of the keys of `labels`, whose hashes are `key_hashes`
-    /// and sum up to `hash`.
-    fn rebuild(&mut self, labels: &[Label<'_>], hash: u64, key_hashes: &[u64]) {
-        self.hash = hash;
+    /// Writes `labels` in this plan's order. `index` maps each key index of
+    /// this plan to its position in `labels`.
+    fn write<U: uWrite>(
+        &self,
+        f: &mut U,
+        labels: &[Label<'_>],
+        index: impl Fn(usize) -> usize,
+    ) -> Result<(), U::Error> {
+        let mut previous_name: Option<&str> = None;
+        for &k in &self.order {
+            let name = piece(&self.names, &self.name_ends, k);
+            if previous_name == Some(name) {
+                // c[impl mattrs.key-sanitize.collisions] - values of one label are joined with `;`
+                f.write_char(';')?;
+            } else {
+                if previous_name.is_some() {
+                    f.write_str("\",")?;
+                }
+                f.write_str(name)?;
+                f.write_str("=\"")?;
+            }
+            // c[impl mattrs.type-conversion] - non-string values are stringified
+            // c[impl attrs.stringify] - as opentelemetry-sdk's `Value::as_str` does
+            write_escaped_value(f, labels[index(k)].1)?;
+            previous_name = Some(name);
+        }
+        if previous_name.is_some() {
+            f.write_char('"')?;
+        }
+        Ok(())
+    }
+
+    /// Makes this the plan of the keys of `labels`.
+    fn rebuild(&mut self, labels: &[Label<'_>]) {
+        self.hash = 0;
         self.key_hashes.clear();
-        self.key_hashes.extend_from_slice(key_hashes);
         self.keys.clear();
         self.key_ends.clear();
         self.names.clear();
@@ -222,9 +277,9 @@ impl KeyPlan {
 }
 
 /// A fast, non-cryptographic hash of `key`.
-fn key_hash(key: &Key) -> u64 {
+fn key_hash(key: &str) -> u64 {
     let mut hasher = FxHasher::default();
-    hasher.write(key.as_str().as_bytes());
+    hasher.write(key.as_bytes());
     hasher.finish()
 }
 
@@ -253,42 +308,43 @@ pub(super) fn write_attrs_tuple<'a, I: Iterator<Item = Label<'a>>, U: uWrite>(
         label_of,
         ..
     } = scratch;
-    key_hashes.clear();
-    key_hashes.extend(labels.iter().map(|(key, _)| key_hash(key)));
-    let hash = key_hashes
-        .iter()
-        .fold(0, |sum, h| u64::wrapping_add(sum, *h));
-    if !plan.place(&labels, hash, key_hashes, label_of) {
-        plan.rebuild(&labels, hash, key_hashes);
-        label_of.clear();
-        label_of.extend(0..labels.len());
-    }
+
+    let reordered = if plan.fits(&labels) {
+        false
+    } else if plan.key_ends.len() == labels.len() {
+        plan.ensure_hashes();
+        key_hashes.clear();
+        key_hashes.extend(labels.iter().map(|(key, _)| key_hash(key.as_str())));
+        let hash = key_hashes
+            .iter()
+            .fold(0, |sum, h| u64::wrapping_add(sum, *h));
+        if plan.place(&labels, hash, key_hashes, label_of) {
+            true
+        } else {
+            plan.rebuild(&labels);
+            plan.set_hashes(hash, key_hashes);
+            false
+        }
+    } else {
+        plan.rebuild(&labels);
+        false
+    };
+
     let attributes = labels.len().saturating_sub(reserved.own);
-    if let Some(shadowing) = plan.shadowing(&labels, label_of, attributes, reserved.labels) {
+    let shadowing = if reordered {
+        plan.shadowing(&labels, |k| label_of[k], attributes, reserved.labels)
+    } else {
+        plan.shadowing(&labels, |k| k, attributes, reserved.labels)
+    };
+    if let Some(shadowing) = shadowing {
         scratch.labels = recycle(labels);
         return Ok(Some(shadowing));
     }
 
-    let mut previous_name: Option<&str> = None;
-    for &k in &plan.order {
-        let name = piece(&plan.names, &plan.name_ends, k);
-        if previous_name == Some(name) {
-            // c[impl mattrs.key-sanitize.collisions] - values of one label are joined with `;`
-            f.write_char(';')?;
-        } else {
-            if previous_name.is_some() {
-                f.write_str("\",")?;
-            }
-            f.write_str(name)?;
-            f.write_str("=\"")?;
-        }
-        // c[impl mattrs.type-conversion] - non-string values are stringified
-        // c[impl attrs.stringify] - as opentelemetry-sdk's `Value::as_str` does
-        write_escaped_value(f, labels[label_of[k]].1)?;
-        previous_name = Some(name);
-    }
-    if previous_name.is_some() {
-        f.write_char('"')?;
+    if reordered {
+        plan.write(f, &labels, |k| label_of[k])?;
+    } else {
+        plan.write(f, &labels, |k| k)?;
     }
     scratch.labels = recycle(labels);
     Ok(None)

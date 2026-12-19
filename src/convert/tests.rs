@@ -282,7 +282,38 @@ fn test_write_attrs_is_independent_of_attribute_order() {
         render(&mut scratch, &attrs[..3]),
         "a_b=\"v1\",host=\"v2\",zone=\"v0\""
     );
+    // A same-length key set replaces the plan and keeps its hashes for reordering.
+    let same_len = [
+        KeyValue::new("x", "1"),
+        KeyValue::new("y", "2"),
+        KeyValue::new("z", "3"),
+    ];
+    let same_len_reordered = [
+        KeyValue::new("z", "3"),
+        KeyValue::new("x", "1"),
+        KeyValue::new("y", "2"),
+    ];
+    assert_eq!(render(&mut scratch, &same_len), "x=\"1\",y=\"2\",z=\"3\"");
+    assert_eq!(
+        render(&mut scratch, &same_len_reordered),
+        "x=\"1\",y=\"2\",z=\"3\""
+    );
     assert_eq!(render(&mut scratch, &permuted), expected);
+
+    // Repeated identical keys keep their input order across permutations.
+    let mut dup_scratch = LabelScratch::default();
+    let dup_a = [
+        KeyValue::new("a", "1"),
+        KeyValue::new("b", "2"),
+        KeyValue::new("a", "3"),
+    ];
+    let dup_b = [
+        KeyValue::new("b", "20"),
+        KeyValue::new("a", "10"),
+        KeyValue::new("a", "30"),
+    ];
+    assert_eq!(render(&mut dup_scratch, &dup_a), "a=\"1;3\",b=\"2\"");
+    assert_eq!(render(&mut dup_scratch, &dup_b), "a=\"10;30\",b=\"20\"");
 }
 
 #[test]
@@ -794,7 +825,8 @@ fn test_reserved_labels_follow_the_set_not_the_plan() {
         (shadowing.map(|s| s.label), output)
     };
 
-    // One plan serves every call, and each call picks its own reserved labels.
+    // One plan serves every call, and each call picks its own reserved labels,
+    // both in order and when the attributes are reordered.
     assert_eq!(
         write(Reserved::SCOPE),
         (None, "a=\"2\",le=\"1\"".to_owned())
@@ -804,6 +836,21 @@ fn test_reserved_labels_follow_the_set_not_the_plan() {
         write(Reserved::SCOPE),
         (None, "a=\"2\",le=\"1\"".to_owned())
     );
+
+    let reordered = [KeyValue::new("a", "2"), KeyValue::new("le", "1")];
+    let mut output = String::new();
+    let shadowing = write_attrs_with(
+        &mut output,
+        &mut scratch,
+        reordered.iter(),
+        Reserved {
+            labels: Reserved::LE,
+            own: 0,
+        },
+    )
+    .unwrap();
+    assert_eq!(shadowing.map(|s| s.label), Some("le"));
+    assert_eq!(output, "");
 }
 
 #[test]
