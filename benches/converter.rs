@@ -13,7 +13,9 @@ use opentelemetry_sdk::metrics::data::ResourceMetrics;
 use ottotom::convert::{Config, WriteOpenMetrics};
 use ottotom_testsupport::resource_metrics::{
     counter_metrics, gauge_metrics, histogram_metrics, make_large_test_metrics, make_test_metrics,
+    shuffled_counter_metrics,
 };
+use ottotom_testsupport::service_metrics::make_service_metrics;
 use tango_bench::{Benchmark, IntoBenchmarks, benchmark_fn, tango_benchmarks};
 
 /// Number of distinct attribute sets used by the scaling benchmarks.
@@ -75,6 +77,21 @@ pub fn benchmarks() -> impl IntoBenchmarks {
                 black_box(&metrics).write_as_openmetrics(black_box(&mut buffer))
             })
         }),
+        // Full conversion of the metrics of one pod of a web service, which has
+        // many metrics of every kind, units, and attributes in no fixed order.
+        benchmark_fn("service_to_string", |b| {
+            let metrics = Rc::new(make_service_metrics());
+            b.iter(move || black_box(&metrics).to_openmetrics_string().unwrap())
+        }),
+        // The same conversion into a reused buffer, as done by the exporter.
+        benchmark_fn("service_into_reused_buffer", |b| {
+            let metrics = Rc::new(make_service_metrics());
+            let mut buffer = String::new();
+            b.iter(move || {
+                buffer.clear();
+                black_box(&metrics).write_as_openmetrics(black_box(&mut buffer))
+            })
+        }),
         // Same payload, but with the `otel_scope_info` and `target_info` metrics disabled.
         benchmark_fn("large_without_scope_and_target_info", |b| {
             let metrics = Rc::new(make_large_test_metrics());
@@ -101,6 +118,10 @@ fn scaling_benchmarks() -> Vec<Benchmark> {
         benchmarks.push(benchmark_fn(
             format!("counter/{points}"),
             scale_bench(counter_metrics(points)),
+        ));
+        benchmarks.push(benchmark_fn(
+            format!("counter_shuffled_labels/{points}"),
+            scale_bench(shuffled_counter_metrics(points)),
         ));
         benchmarks.push(benchmark_fn(
             format!("gauge/{points}"),
