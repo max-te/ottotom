@@ -239,7 +239,7 @@ impl WriteOpenMetrics for ResourceMetrics {
         let mut ctx = Context::with_config(f, config);
 
         if ctx.config.target_info_enabled {
-            write_target_info(&mut ctx.f, self.resource())?;
+            write_target_info(&mut ctx, self.resource())?;
         }
 
         let mut scopes: Vec<&ScopeMetrics> = self.scope_metrics().collect();
@@ -254,7 +254,7 @@ impl WriteOpenMetrics for ResourceMetrics {
 
         if ctx.config.scope_info_enabled {
             // c[impl scope.config-disable] - the config struct is the configuration switch
-            write_otel_scope_info(&mut ctx.f, &scopes, ctx.config)?;
+            write_otel_scope_info(&mut ctx, &scopes)?;
         }
 
         let Plan { names, mut members } = Plan::new(&scopes);
@@ -346,22 +346,22 @@ impl WriteOpenMetrics for ResourceMetrics {
 
 // c[impl resource.target-info]
 fn write_target_info<U: uWrite>(
-    f: &mut U,
+    ctx: &mut Context<U>,
     resource: &opentelemetry_sdk::Resource,
 ) -> Result<(), U::Error> {
     // c[impl resource.target-labels] - info-typed, only resource attributes
-    f.write_str("# TYPE target info\n")?;
+    ctx.f.write_str("# TYPE target info\n")?;
     // om[impl info.suffix]
-    f.write_str("target_info{")?;
+    ctx.f.write_str("target_info{")?;
     // c[impl resource.attrs-sanitize] - resource attrs go through the same sanitization
     write_attrs_tuple(
-        f,
-        &mut LabelScratch::default(),
+        &mut ctx.f,
+        &mut ctx.label_scratch,
         resource.iter(),
         Reserved::NONE,
     )?;
     // om[impl info.value]
-    f.write_str("} 1\n")?;
+    ctx.f.write_str("} 1\n")?;
     Ok(())
 }
 
@@ -660,28 +660,26 @@ fn write_header<U: uWrite>(
 /// Write a `otel_scope` metric of type info for all scopes in `metrics`
 /// according to the [spec](https://github.com/open-telemetry/opentelemetry-specification/blob/v1.45.0/specification/compatibility/prometheus_and_openmetrics.md#instrumentation-scope-1).
 fn write_otel_scope_info<U: uWrite>(
-    f: &mut U,
-    metrics: &'_ Vec<&ScopeMetrics>,
-    config: Config,
+    ctx: &mut Context<U>,
+    metrics: &[&ScopeMetrics],
 ) -> Result<(), U::Error> {
     // c[impl scope.info]
-    f.write_str("# TYPE otel_scope info\n")?;
+    ctx.f.write_str("# TYPE otel_scope info\n")?;
 
-    let mut scratch = LabelScratch::default();
     for scope in metrics {
         // c[impl scope.name-version]
         let otel_attrs =
-            make_scope_name_attrs(config, scope.scope().name(), scope.scope().version());
-        f.write_str("otel_scope_info{")?;
+            make_scope_name_attrs(ctx.config, scope.scope().name(), scope.scope().version());
+        ctx.f.write_str("otel_scope_info{")?;
         // c[impl scope.attribute-labels]
         write_attrs_with(
-            f,
-            &mut scratch,
+            &mut ctx.f,
+            &mut ctx.label_scratch,
             otel_attrs.iter().chain(scope.scope().attributes()),
             Reserved::NONE,
         )?;
         // om[impl info.value]
-        f.write_str("} 1\n")?;
+        ctx.f.write_str("} 1\n")?;
     }
     Ok(())
 }

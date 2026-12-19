@@ -456,7 +456,7 @@ fn test_write_otel_scope_info() {
     let scopes: Vec<&ScopeMetrics> = resource_metrics.scope_metrics().collect();
 
     let mut output = String::new();
-    write_otel_scope_info(&mut output, &scopes, Config::default()).unwrap();
+    write_otel_scope_info(&mut Context::with_output(&mut output), &scopes).unwrap();
 
     // c[verify scope.info]
     assert!(output.contains("# TYPE otel_scope info"));
