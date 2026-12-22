@@ -17,7 +17,7 @@ use ottotom_testsupport::timestamps::ExtractTimestamps;
 
 use super::exemplar::{ExemplarPoint, falls_in_bucket};
 use super::label_sets::sort_by_label_set;
-use super::labels::{write_attrs, write_escaped_value};
+use super::labels::{LabelScratch, Reserved, write_attrs, write_attrs_with, write_escaped_value};
 use super::*;
 
 fn strip_otel_scope_name(s: &str) -> String {
@@ -246,6 +246,100 @@ fn test_write_attrs_concatenates_colliding_labels() {
 }
 
 #[test]
+// c[verify mattrs.key-sanitize.collisions]
+fn test_write_attrs_is_independent_of_attribute_order() {
+    let attrs: Vec<KeyValue> = ["zone", "a.b", "host", "a_b", "env", "region", "app", "tier"]
+        .iter()
+        .enumerate()
+        .map(|(i, key)| KeyValue::new(*key, format!("v{i}")))
+        .collect();
+    let render = |scratch: &mut LabelScratch, attrs: &[KeyValue]| {
+        let mut output = String::new();
+        write_attrs_with(&mut output, scratch, attrs.iter(), Reserved::NONE).unwrap();
+        output
+    };
+    let expected = render(&mut LabelScratch::default(), &attrs);
+    assert_eq!(
+        expected,
+        "a_b=\"v1;v3\",app=\"v6\",env=\"v4\",host=\"v2\",region=\"v5\",tier=\"v7\",zone=\"v0\""
+    );
+
+    // One scratch serves all permutations, so the plan of the first is reused.
+    let mut scratch = LabelScratch::default();
+    let mut permuted = attrs.clone();
+    let mut state = 1_u32;
+    for _ in 0..50 {
+        // Fisher-Yates with a fixed linear congruential generator
+        for i in (1..permuted.len()).rev() {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            permuted.swap(i, (state >> 16) as usize % (i + 1));
+        }
+        assert_eq!(render(&mut scratch, &permuted), expected, "{permuted:?}");
+    }
+
+    assert_eq!(
+        render(&mut scratch, &attrs[..3]),
+        "a_b=\"v1\",host=\"v2\",zone=\"v0\""
+    );
+    let same_len = [
+        KeyValue::new("x", "1"),
+        KeyValue::new("y", "2"),
+        KeyValue::new("z", "3"),
+    ];
+    let same_len_reordered = [
+        KeyValue::new("z", "3"),
+        KeyValue::new("x", "1"),
+        KeyValue::new("y", "2"),
+    ];
+    assert_eq!(render(&mut scratch, &same_len), "x=\"1\",y=\"2\",z=\"3\"");
+    assert_eq!(
+        render(&mut scratch, &same_len_reordered),
+        "x=\"1\",y=\"2\",z=\"3\""
+    );
+    assert_eq!(render(&mut scratch, &permuted), expected);
+
+    // Repeated identical keys keep their input order across permutations.
+    let mut dup_scratch = LabelScratch::default();
+    let dup_a = [
+        KeyValue::new("a", "1"),
+        KeyValue::new("b", "2"),
+        KeyValue::new("a", "3"),
+    ];
+    let dup_b = [
+        KeyValue::new("b", "20"),
+        KeyValue::new("a", "10"),
+        KeyValue::new("a", "30"),
+    ];
+    assert_eq!(render(&mut dup_scratch, &dup_a), "a=\"1;3\",b=\"2\"");
+    assert_eq!(render(&mut dup_scratch, &dup_b), "a=\"10;30\",b=\"20\"");
+}
+
+#[test]
+fn test_label_scratch_keeps_the_four_most_recently_used_key_sets() {
+    let mut scratch = LabelScratch::default();
+    let mut write = |keys: &[&'static str], expected: &str| {
+        let attrs: Vec<KeyValue> = keys.iter().map(|&key| KeyValue::new(key, key)).collect();
+        let mut output = String::new();
+        write_attrs_with(&mut output, &mut scratch, attrs.iter(), Reserved::NONE).unwrap();
+        assert_eq!(output, expected);
+        scratch.cached_keys().join(",")
+    };
+
+    write(&["a", "b"], r#"a="a",b="b""#);
+    write(&["c", "d"], r#"c="c",d="d""#);
+    write(&["e"], r#"e="e""#);
+    assert_eq!(write(&["f"], r#"f="f""#), "f,e,cd,ab");
+    // A hit moves its plan to the front.
+    assert_eq!(write(&["a", "b"], r#"a="a",b="b""#), "ab,f,e,cd");
+    // A reordered hit keeps the key order of the plan.
+    assert_eq!(write(&["d", "c"], r#"c="c",d="d""#), "cd,ab,f,e");
+    // A miss evicts the least recently used plan.
+    assert_eq!(write(&["g"], r#"g="g""#), "g,cd,ab,f");
+    assert_eq!(write(&["h", "i"], r#"h="h",i="i""#), "hi,g,cd,ab");
+    assert_eq!(write(&["i", "h"], r#"h="h",i="i""#), "hi,g,cd,ab");
+}
+
+#[test]
 // c[verify attrs.stringify]
 fn test_write_attrs_stringify() {
     let mut output = String::new();
@@ -385,7 +479,7 @@ fn test_write_otel_scope_info() {
     let scopes: Vec<&ScopeMetrics> = resource_metrics.scope_metrics().collect();
 
     let mut output = String::new();
-    write_otel_scope_info(&mut output, &scopes, Config::default()).unwrap();
+    write_otel_scope_info(&mut Context::with_output(&mut output), &scopes).unwrap();
 
     // c[verify scope.info]
     assert!(output.contains("# TYPE otel_scope info"));
@@ -698,10 +792,28 @@ fn test_write_gauge_drops_points_shadowing_scope_labels() {
     assert!(output.contains("otel_scope_name=\"x\""), "{output}");
 }
 
+/// The reserved label that the attribute `key` would be written as, if any.
+fn shadowed_label(key: &str, labels: u8) -> Option<&'static str> {
+    let attrs = [KeyValue::new(key.to_owned(), "x")];
+    let reserved = Reserved { labels, own: 0 };
+    write_attrs_with(
+        &mut String::new(),
+        &mut LabelScratch::default(),
+        attrs.iter(),
+        reserved,
+    )
+    .unwrap()
+    .map(|shadowing| shadowing.label)
+}
+
 #[test]
-fn test_sanitizes_to() {
+fn test_reserved_label_is_found_by_its_sanitized_name() {
     for key in ["otel_scope_name", "otel.scope.name", "otel__scope-name"] {
-        assert!(sanitizes_to(key, "otel_scope_name"), "{key}");
+        assert_eq!(
+            shadowed_label(key, Reserved::SCOPE),
+            Some("otel_scope_name"),
+            "{key}"
+        );
     }
     for key in [
         "otel.scope.names",
@@ -709,12 +821,93 @@ fn test_sanitizes_to() {
         "_otel_scope_name",
         "Otel_scope_name",
     ] {
-        assert!(!sanitizes_to(key, "otel_scope_name"), "{key}");
+        assert_eq!(shadowed_label(key, Reserved::SCOPE), None, "{key}");
     }
-    assert!(sanitizes_to("le", "le"));
+    assert_eq!(shadowed_label("le", Reserved::LE), Some("le"));
     for key in ["le.", "1le", ".le", "lee"] {
-        assert!(!sanitizes_to(key, "le"), "{key}");
+        assert_eq!(shadowed_label(key, Reserved::LE), None, "{key}");
     }
+    // A label that the set does not reserve is free to use.
+    assert_eq!(shadowed_label("le", Reserved::SCOPE), None);
+    assert_eq!(shadowed_label("otel_scope_name", Reserved::LE), None);
+}
+
+#[test]
+fn test_reserved_labels_follow_the_set_not_the_plan() {
+    let attrs = [KeyValue::new("le", "1"), KeyValue::new("a", "2")];
+    let mut scratch = LabelScratch::default();
+    let mut write = |labels: u8| {
+        let mut output = String::new();
+        let shadowing = write_attrs_with(
+            &mut output,
+            &mut scratch,
+            attrs.iter(),
+            Reserved { labels, own: 0 },
+        )
+        .unwrap();
+        (shadowing.map(|s| s.label), output)
+    };
+
+    // One plan serves every call, and each call picks its own reserved labels,
+    // both in order and when the attributes are reordered.
+    assert_eq!(
+        write(Reserved::SCOPE),
+        (None, "a=\"2\",le=\"1\"".to_owned())
+    );
+    assert_eq!(write(Reserved::LE), (Some("le"), String::new()));
+    assert_eq!(
+        write(Reserved::SCOPE),
+        (None, "a=\"2\",le=\"1\"".to_owned())
+    );
+
+    let reordered = [KeyValue::new("a", "2"), KeyValue::new("le", "1")];
+    let mut output = String::new();
+    let shadowing = write_attrs_with(
+        &mut output,
+        &mut scratch,
+        reordered.iter(),
+        Reserved {
+            labels: Reserved::LE,
+            own: 0,
+        },
+    )
+    .unwrap();
+    assert_eq!(shadowing.map(|s| s.label), Some("le"));
+    assert_eq!(output, "");
+}
+
+#[test]
+fn test_labels_added_by_the_converter_may_take_reserved_names() {
+    let attrs = [
+        KeyValue::new("a", "1"),
+        KeyValue::new("otel_scope_name", "scope"),
+    ];
+    let write = |own: usize| {
+        let mut output = String::new();
+        let reserved = Reserved {
+            labels: Reserved::SCOPE,
+            own,
+        };
+        let shadowing = write_attrs_with(
+            &mut output,
+            &mut LabelScratch::default(),
+            attrs.iter(),
+            reserved,
+        )
+        .unwrap();
+        (shadowing.map(|s| s.key.to_owned()), output)
+    };
+
+    // The last label is the converter's own, so only `a` is an attribute.
+    assert_eq!(
+        write(1),
+        (None, "a=\"1\",otel_scope_name=\"scope\"".to_owned())
+    );
+    // With both labels as attributes, `otel_scope_name` is one of them.
+    assert_eq!(
+        write(0),
+        (Some("otel_scope_name".to_owned()), String::new())
+    );
 }
 
 /// A histogram with explicit bucket `bounds` and one observation of `value`.

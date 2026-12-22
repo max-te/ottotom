@@ -16,7 +16,7 @@ use unit::get_unit_suffixes;
 use exemplar::{write_bucket_exemplar, write_exemplar};
 use label_sets::{LabeledPoint, drop_repeated_label_sets};
 use labels::{
-    LabelScratch, NameKind, hash_attrs, sanitizes_to, write_attrs_tuple, write_attrs_with,
+    LabelScratch, NameKind, Reserved, Shadowing, hash_attrs, write_attrs_tuple, write_attrs_with,
     write_escaped, write_sanitized_name,
 };
 
@@ -239,7 +239,7 @@ impl WriteOpenMetrics for ResourceMetrics {
         let mut ctx = Context::with_config(f, config);
 
         if ctx.config.target_info_enabled {
-            write_target_info(&mut ctx.f, self.resource())?;
+            write_target_info(&mut ctx, self.resource())?;
         }
 
         let mut scopes: Vec<&ScopeMetrics> = self.scope_metrics().collect();
@@ -254,7 +254,7 @@ impl WriteOpenMetrics for ResourceMetrics {
 
         if ctx.config.scope_info_enabled {
             // c[impl scope.config-disable] - the config struct is the configuration switch
-            write_otel_scope_info(&mut ctx.f, &scopes, ctx.config)?;
+            write_otel_scope_info(&mut ctx, &scopes)?;
         }
 
         let Plan { names, mut members } = Plan::new(&scopes);
@@ -346,17 +346,22 @@ impl WriteOpenMetrics for ResourceMetrics {
 
 // c[impl resource.target-info]
 fn write_target_info<U: uWrite>(
-    f: &mut U,
+    ctx: &mut Context<U>,
     resource: &opentelemetry_sdk::Resource,
 ) -> Result<(), U::Error> {
     // c[impl resource.target-labels] - info-typed, only resource attributes
-    f.write_str("# TYPE target info\n")?;
+    ctx.f.write_str("# TYPE target info\n")?;
     // om[impl info.suffix]
-    f.write_str("target_info{")?;
+    ctx.f.write_str("target_info{")?;
     // c[impl resource.attrs-sanitize] - resource attrs go through the same sanitization
-    write_attrs_tuple(f, &mut LabelScratch::default(), resource.iter())?;
+    write_attrs_tuple(
+        &mut ctx.f,
+        &mut ctx.label_scratch,
+        resource.iter(),
+        Reserved::NONE,
+    )?;
     // om[impl info.value]
-    f.write_str("} 1\n")?;
+    ctx.f.write_str("} 1\n")?;
     Ok(())
 }
 
@@ -655,27 +660,26 @@ fn write_header<U: uWrite>(
 /// Write a `otel_scope` metric of type info for all scopes in `metrics`
 /// according to the [spec](https://github.com/open-telemetry/opentelemetry-specification/blob/v1.45.0/specification/compatibility/prometheus_and_openmetrics.md#instrumentation-scope-1).
 fn write_otel_scope_info<U: uWrite>(
-    f: &mut U,
-    metrics: &'_ Vec<&ScopeMetrics>,
-    config: Config,
+    ctx: &mut Context<U>,
+    metrics: &[&ScopeMetrics],
 ) -> Result<(), U::Error> {
     // c[impl scope.info]
-    f.write_str("# TYPE otel_scope info\n")?;
+    ctx.f.write_str("# TYPE otel_scope info\n")?;
 
-    let mut scratch = LabelScratch::default();
     for scope in metrics {
         // c[impl scope.name-version]
         let otel_attrs =
-            make_scope_name_attrs(config, scope.scope().name(), scope.scope().version());
-        f.write_str("otel_scope_info{")?;
+            make_scope_name_attrs(ctx.config, scope.scope().name(), scope.scope().version());
+        ctx.f.write_str("otel_scope_info{")?;
         // c[impl scope.attribute-labels]
         write_attrs_with(
-            f,
-            &mut scratch,
+            &mut ctx.f,
+            &mut ctx.label_scratch,
             otel_attrs.iter().chain(scope.scope().attributes()),
+            Reserved::NONE,
         )?;
         // om[impl info.value]
-        f.write_str("} 1\n")?;
+        ctx.f.write_str("} 1\n")?;
     }
     Ok(())
 }
@@ -824,22 +828,34 @@ impl<D: DataPoints> FamilyMember for D {
     ) {
         // c[impl scope.labels-on-points]
         let scope_name_attrs = make_scope_name_attrs(family.ctx.config, scope_name, scope_version);
-        let reserved = reserved_labels(family.ctx.config, D::HISTOGRAM);
+        let reserved = Reserved {
+            labels: reserved_labels(family.ctx.config, D::HISTOGRAM),
+            own: scope_name_attrs.len(),
+        };
         let data_points = self.points();
         let count = data_points.size_hint().0;
         points.reserve(count);
         for (index, point) in data_points.enumerate() {
-            if !keeps_reserved_labels(family.name, D::attributes(point), reserved)
-                || !self.keeps_value(family.name, point)
-            {
-                continue;
-            }
             let start = text.len();
-            let Ok(()) = write_attrs_with(
+            let Ok(shadowing) = write_attrs_with(
                 text,
                 &mut family.ctx.label_scratch,
                 D::attributes(point).chain(scope_name_attrs.iter()),
+                reserved,
             );
+            if let Some(Shadowing { key, label }) = shadowing {
+                // c[impl metadata.drop-warn]
+                warn!(
+                    points = 1,
+                    "Dropping a point of {}: its attribute {key:?} would be written as the reserved label `{label}`",
+                    family.name,
+                );
+                continue;
+            }
+            if !self.keeps_value(family.name, point) {
+                text.truncate(start);
+                continue;
+            }
             points.push(LabeledPoint {
                 member,
                 point: index,
@@ -1302,43 +1318,14 @@ fn make_scope_name_attrs(
 
 /// The labels the converter adds to a point itself, so no point attribute may
 /// be written under one of these names.
-fn reserved_labels(config: Config, histogram: bool) -> &'static [&'static str] {
+fn reserved_labels(config: Config, histogram: bool) -> u8 {
     // om[impl histogram.nole] - `le` is reserved for the bucket threshold
     match (config.scope_info_enabled, histogram) {
-        (true, true) => &["le", "otel_scope_name", "otel_scope_version"],
-        (true, false) => &["otel_scope_name", "otel_scope_version"],
-        (false, true) => &["le"],
-        (false, false) => &[],
+        (true, true) => Reserved::LE | Reserved::SCOPE,
+        (true, false) => Reserved::SCOPE,
+        (false, true) => Reserved::LE,
+        (false, false) => 0,
     }
-}
-
-/// Whether a point of `metric` keeps the `reserved` labels intact. A point with
-/// an attribute that would be written as one of them is dropped with a warning.
-// om[impl labels.unique] - an attribute must not repeat a label the converter adds
-fn keeps_reserved_labels<'a>(
-    metric: &str,
-    mut attrs: impl Iterator<Item = &'a KeyValue>,
-    reserved: &[&'static str],
-) -> bool {
-    if reserved.is_empty() {
-        return true;
-    }
-    let shadowing = attrs.find_map(|kv| {
-        reserved
-            .iter()
-            .find(|label| sanitizes_to(kv.key.as_str(), label))
-            .map(|label| (kv, *label))
-    });
-    let Some((kv, label)) = shadowing else {
-        return true;
-    };
-    // c[impl metadata.drop-warn]
-    warn!(
-        points = 1,
-        "Dropping a point of {metric}: its attribute {:?} would be written as the reserved label `{label}`",
-        kv.key.as_str()
-    );
-    false
 }
 
 /// Renders [`SystemTime`] as a unix timestamp in float seconds into `buffer`.
