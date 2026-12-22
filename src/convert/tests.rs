@@ -277,12 +277,10 @@ fn test_write_attrs_is_independent_of_attribute_order() {
         assert_eq!(render(&mut scratch, &permuted), expected, "{permuted:?}");
     }
 
-    // A different key set replaces the plan, and the old one fits again later.
     assert_eq!(
         render(&mut scratch, &attrs[..3]),
         "a_b=\"v1\",host=\"v2\",zone=\"v0\""
     );
-    // A same-length key set replaces the plan and keeps its hashes for reordering.
     let same_len = [
         KeyValue::new("x", "1"),
         KeyValue::new("y", "2"),
@@ -314,6 +312,31 @@ fn test_write_attrs_is_independent_of_attribute_order() {
     ];
     assert_eq!(render(&mut dup_scratch, &dup_a), "a=\"1;3\",b=\"2\"");
     assert_eq!(render(&mut dup_scratch, &dup_b), "a=\"10;30\",b=\"20\"");
+}
+
+#[test]
+fn test_label_scratch_keeps_the_four_most_recently_used_key_sets() {
+    let mut scratch = LabelScratch::default();
+    let mut write = |keys: &[&'static str], expected: &str| {
+        let attrs: Vec<KeyValue> = keys.iter().map(|&key| KeyValue::new(key, key)).collect();
+        let mut output = String::new();
+        write_attrs_with(&mut output, &mut scratch, attrs.iter(), Reserved::NONE).unwrap();
+        assert_eq!(output, expected);
+        scratch.cached_keys().join(",")
+    };
+
+    write(&["a", "b"], r#"a="a",b="b""#);
+    write(&["c", "d"], r#"c="c",d="d""#);
+    write(&["e"], r#"e="e""#);
+    assert_eq!(write(&["f"], r#"f="f""#), "f,e,cd,ab");
+    // A hit moves its plan to the front.
+    assert_eq!(write(&["a", "b"], r#"a="a",b="b""#), "ab,f,e,cd");
+    // A reordered hit keeps the key order of the plan.
+    assert_eq!(write(&["d", "c"], r#"c="c",d="d""#), "cd,ab,f,e");
+    // A miss evicts the least recently used plan.
+    assert_eq!(write(&["g"], r#"g="g""#), "g,cd,ab,f");
+    assert_eq!(write(&["h", "i"], r#"h="h",i="i""#), "hi,g,cd,ab");
+    assert_eq!(write(&["i", "h"], r#"h="h",i="i""#), "hi,g,cd,ab");
 }
 
 #[test]

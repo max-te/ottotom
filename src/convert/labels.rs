@@ -61,17 +61,28 @@ pub(super) fn write_attrs_with<'a, I: Iterator<Item = &'a KeyValue>, U: uWrite>(
 /// One label while a label set is written: its original key and its value.
 type Label<'a> = (&'a Key, &'a Value);
 
+/// How many key plans a [`LabelScratch`] keeps.
+const CACHED_PLANS: usize = 4;
+
 /// Reusable buffers for writing one label set.
 #[derive(Default)]
 pub(super) struct LabelScratch {
-    /// the names and write order of the keys of the last label set
-    plan: KeyPlan,
+    /// the plans of recent key sets, most recently used first
+    plans: [KeyPlan; CACHED_PLANS],
     /// the hash of each key of the label set being written
     key_hashes: Vec<u64>,
     /// for each key of the plan, the index of its label in the label set being written
     label_of: Vec<usize>,
     /// the memory of a `Vec<Label>`, kept empty between label sets
     labels: Vec<(usize, usize)>,
+}
+
+#[cfg(test)]
+impl LabelScratch {
+    /// The keys of each cached plan, back to back.
+    pub(super) fn cached_keys(&self) -> Vec<&str> {
+        self.plans.iter().map(|plan| plan.keys.as_str()).collect()
+    }
 }
 
 // The label list reuses the memory of `LabelScratch::labels`, so both
@@ -244,6 +255,12 @@ impl KeyPlan {
         self.key_ends.clear();
         self.names.clear();
         self.name_ends.clear();
+        // Reserving once saves the reallocations of a plan's first use.
+        let key_bytes = labels.iter().map(|(key, _)| key.as_str().len()).sum();
+        self.keys.reserve(key_bytes);
+        self.key_ends.reserve(labels.len());
+        self.names.reserve(key_bytes);
+        self.name_ends.reserve(labels.len());
         for (key, _) in labels {
             self.keys.push_str(key.as_str());
             self.key_ends.push(self.keys.len());
@@ -283,6 +300,51 @@ fn key_hash(key: &str) -> u64 {
     hasher.finish()
 }
 
+/// Moves the plan for the keys of `labels` to the front of `plans`. If no plan
+/// has these keys, the least recently used plan is rebuilt for them.
+///
+/// Returns whether the labels are in a different order than the keys of the
+/// front plan. In that case, `label_of[k]` is the index of the label with the
+/// `k`-th key.
+fn select_plan(
+    plans: &mut [KeyPlan; CACHED_PLANS],
+    labels: &[Label<'_>],
+    key_hashes: &mut Vec<u64>,
+    label_of: &mut Vec<usize>,
+) -> bool {
+    // Exact key order is tried on all plans first, because it needs no hashing.
+    if let Some(i) = plans.iter().position(|plan| plan.fits(labels)) {
+        plans[..=i].rotate_right(1);
+        return false;
+    }
+
+    let mut hash = None;
+    for i in 0..plans.len() {
+        if plans[i].key_ends.len() != labels.len() {
+            continue;
+        }
+        let hash = *hash.get_or_insert_with(|| {
+            key_hashes.clear();
+            key_hashes.extend(labels.iter().map(|(key, _)| key_hash(key.as_str())));
+            key_hashes
+                .iter()
+                .fold(0, |sum, h| u64::wrapping_add(sum, *h))
+        });
+        plans[i].ensure_hashes();
+        if plans[i].place(labels, hash, key_hashes, label_of) {
+            plans[..=i].rotate_right(1);
+            return true;
+        }
+    }
+
+    plans.rotate_right(1);
+    plans[0].rebuild(labels);
+    if let Some(hash) = hash {
+        plans[0].set_hashes(hash, key_hashes);
+    }
+    false
+}
+
 /// Turns an empty `Vec<T>` into an empty `Vec<V>`. The standard library
 /// collects a mapped `vec::IntoIter` in place when `T` and `V` have the same
 /// layout, so the memory is reused and nothing is allocated.
@@ -303,32 +365,14 @@ pub(super) fn write_attrs_tuple<'a, I: Iterator<Item = Label<'a>>, U: uWrite>(
     let mut labels: Vec<Label<'a>> = recycle(std::mem::take(&mut scratch.labels));
     labels.extend(attrs);
     let LabelScratch {
-        plan,
+        plans,
         key_hashes,
         label_of,
         ..
     } = scratch;
 
-    let reordered = if plan.fits(&labels) {
-        false
-    } else if plan.key_ends.len() == labels.len() {
-        plan.ensure_hashes();
-        key_hashes.clear();
-        key_hashes.extend(labels.iter().map(|(key, _)| key_hash(key.as_str())));
-        let hash = key_hashes
-            .iter()
-            .fold(0, |sum, h| u64::wrapping_add(sum, *h));
-        if plan.place(&labels, hash, key_hashes, label_of) {
-            true
-        } else {
-            plan.rebuild(&labels);
-            plan.set_hashes(hash, key_hashes);
-            false
-        }
-    } else {
-        plan.rebuild(&labels);
-        false
-    };
+    let reordered = select_plan(plans, &labels, key_hashes, label_of);
+    let plan = &plans[0];
 
     let attributes = labels.len().saturating_sub(reserved.own);
     let shadowing = if reordered {
