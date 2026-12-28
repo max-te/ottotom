@@ -1,5 +1,7 @@
 //! Replays a [`Scenario`] through a real `opentelemetry_sdk` pipeline.
 
+use std::collections::HashMap;
+
 use opentelemetry::metrics::{Counter, Gauge, Histogram, Meter, MeterProvider, UpDownCounter};
 use opentelemetry::{InstrumentationScope, KeyValue, Value};
 use opentelemetry_sdk::Resource;
@@ -46,6 +48,53 @@ pub fn collect(scenario: &Scenario, order: Order) -> ResourceMetrics {
         .enumerate()
         .flat_map(|(s, scope)| (0..scope.instruments.len()).map(move |i| (s, i)))
         .collect();
+    let scopes: Vec<InstrumentationScope> = scenario
+        .scopes
+        .iter()
+        .map(|scope| {
+            let mut builder = InstrumentationScope::builder(scope.name.clone())
+                .with_attributes(key_values(&scope.attrs, Order::AsWritten));
+            if let Some(version) = &scope.version {
+                builder = builder.with_version(version.clone());
+            }
+            builder.build()
+        })
+        .collect();
+    #[derive(Eq, Hash, PartialEq)]
+    struct HistogramKey<'a> {
+        scope: &'a InstrumentationScope,
+        name: String,
+        description: &'a str,
+        is_f64: bool,
+        unit: &'a str,
+    }
+    // The SDK caches aggregators per scope by lowercased name, description,
+    // kind, unit and number type, leaving out histogram boundaries. Reuse the
+    // AsWritten first-seen bounds so creation order cannot change a stream's
+    // buckets.
+    let mut first_bounds: HashMap<HistogramKey<'_>, Option<Vec<f64>>> = HashMap::new();
+    let effective_bounds: Vec<Option<Vec<f64>>> = positions
+        .iter()
+        .map(|&(s, i)| {
+            let instrument = &scenario.scopes[s].instruments[i];
+            let is_f64 = match instrument.kind {
+                Kind::U64Histogram => false,
+                Kind::F64Histogram => true,
+                _ => return None,
+            };
+            let key = HistogramKey {
+                scope: &scopes[s],
+                name: instrument.name.to_ascii_lowercase(),
+                description: instrument.description.as_str(),
+                is_f64,
+                unit: instrument.unit.as_str(),
+            };
+            first_bounds
+                .entry(key)
+                .or_insert_with(|| instrument.bounds.as_deref().map(valid_bounds))
+                .clone()
+        })
+        .collect();
     let mut handles: Vec<Option<Handle>> = positions.iter().map(|_| None).collect();
     // One meter per scenario scope, as an application holds one per library.
     let mut meters: Vec<Option<Meter>> = scenario.scopes.iter().map(|_| None).collect();
@@ -56,15 +105,12 @@ pub fn collect(scenario: &Scenario, order: Order) -> ResourceMetrics {
     for slot in creation_order {
         let (s, i) = positions[slot];
         let scope = &scenario.scopes[s];
-        let meter = meters[s].get_or_insert_with(|| {
-            let mut builder = InstrumentationScope::builder(scope.name.clone())
-                .with_attributes(key_values(&scope.attrs, Order::AsWritten));
-            if let Some(version) = &scope.version {
-                builder = builder.with_version(version.clone());
-            }
-            provider.meter_with_scope(builder.build())
-        });
-        handles[slot] = Some(Handle::create(meter, &scope.instruments[i]));
+        let meter = meters[s].get_or_insert_with(|| provider.meter_with_scope(scopes[s].clone()));
+        handles[slot] = Some(Handle::create(
+            meter,
+            &scope.instruments[i],
+            effective_bounds[slot].clone(),
+        ));
     }
 
     for (slot, &(s, i)) in positions.iter().enumerate() {
@@ -137,11 +183,10 @@ enum Handle {
 }
 
 impl Handle {
-    fn create(meter: &Meter, instrument: &Instrument) -> Self {
+    fn create(meter: &Meter, instrument: &Instrument, bounds: Option<Vec<f64>>) -> Self {
         let name = instrument.name.clone();
         let unit = instrument.unit.clone();
         let description = instrument.description.clone();
-        let bounds = instrument.bounds.as_deref().map(valid_bounds);
         match instrument.kind {
             Kind::U64Counter => Handle::U64Counter(
                 meter
