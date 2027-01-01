@@ -10,7 +10,7 @@ ottotom = { path = ".." }
 ottotom-testsupport = { path = "../testsupport" }
 opentelemetry = { workspace = true, features = ["metrics"] }
 opentelemetry_sdk = { workspace = true, features = ["experimental_metrics_custom_reader"] }
-ephyra = "0.0.1"
+ephyra = "0.0.2"
 
 [dev-dependencies]
 openmetrics-parser = "0.5.1"
